@@ -1,0 +1,86 @@
+#!/bin/bash
+# check-sanitised.sh — Casebook System (AI MemoryCore). A tripwire that refuses employer data in the casebook.
+#
+#   scripts/check-sanitised.sh                 STAGED content (what the commit will contain) — pre-commit hook
+#   scripts/check-sanitised.sh --message FILE  a commit message — commit-msg hook
+#   scripts/check-sanitised.sh --all           every tracked + untracked file in the working tree
+#   scripts/check-sanitised.sh --history       every commit in the repo history — run before the FIRST push
+#
+# Config lives OUTSIDE any git repo (a list of names is itself sensitive):
+#   denylist   ${CASEBOOK_DENYLIST:-~/.config/casebook/denylist.txt}   one term per line, # comments, whole-word, any case
+#   ID pattern ${CASEBOOK_ID_REGEX:-first line of ~/.config/casebook/id-regex.txt}   optional, POSIX ERE, [0-9] not \d
+# Fails closed: no denylist, or a denylist inside a git repo => refuse.
+set -uo pipefail
+ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "REFUSED: not inside a git repo" >&2; exit 2; }
+cd "$ROOT" || exit 2
+SELF=scripts/check-sanitised.sh
+CFG="${XDG_CONFIG_HOME:-$HOME/.config}/casebook"
+DENY="${CASEBOOK_DENYLIST:-$CFG/denylist.txt}"
+IDRX="${CASEBOOK_ID_REGEX:-}"
+[ -z "$IDRX" ] && [ -s "$CFG/id-regex.txt" ] && IDRX=$(grep -v '^[[:space:]]*\(#\|$\)' "$CFG/id-regex.txt" | head -1)
+
+[ -s "$DENY" ] || { echo "REFUSED: denylist missing or empty at $DENY" >&2; exit 1; }
+DENYDIR=$(cd "$(dirname "$DENY")" && pwd)
+if git -C "$DENYDIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  echo "REFUSED: the denylist is inside a git repo ($DENYDIR). Move it out, e.g. to $CFG/denylist.txt" >&2; exit 1; fi
+# strip Windows CR and surrounding spaces: a CRLF denylist would otherwise match nothing, silently
+TERMS=$(tr -d '\r' < "$DENY" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | grep -v '^\(#\|$\)')
+[ -n "$TERMS" ] || { echo "REFUSED: denylist has no terms" >&2; exit 1; }
+NTERMS=$(printf '%s\n' "$TERMS" | wc -l)
+# Denylist as one ERE: `_` `.` `-` count as separators (grep -w would treat `_` as a letter, so `acme_prod` slipped),
+# and a multi-word term also matches joined or snake/kebab/dotted (`mei ling` ~ `MeiLing`, `mei_ling`, `mei-ling`).
+DENYRX=$(printf '%s\n' "$TERMS" | sed -e 's/[][\.^$*+?(){}|/]/\\&/g' -e 's/[[:space:]]\{1,\}/[ _.-]?/g' | paste -sd'|' -)
+DENYRX="(^|[^[:alnum:]])($DENYRX)([^[:alnum:]]|$)"
+camel() { sed 's/\([[:lower:][:digit:]]\)\([[:upper:]]\)/\1 \2/g'; }   # AcmeCorp -> Acme Corp, so `acme` matches
+
+# NOTE: scan must never run in a pipeline (subshell): `cmd | scan` loses hits=1. Use `scan < <(cmd)`.
+hits=0
+TMP=$(mktemp); TMPC=$(mktemp); trap 'rm -f "$TMP" "$TMPC"' EXIT
+rule() {  # $1 label, $2 display name, $3 file to scan, rest = grep args
+  local label=$1 name=$2 file=$3; shift 3
+  local out; out=$(grep -n "$@" -- "$file" 2>/dev/null) || return 0
+  while IFS= read -r l; do printf -- '--- %s: %s:%s\n' "$label" "$name" "$l" | cut -c1-200; done <<< "$out"
+  hits=1
+}
+scan() {  # $1 display name; content on stdin
+  local name=$1
+  cat > "$TMP"
+  if printf '%s\n' "$name" | camel | grep -q -i -E -e "$DENYRX"; then
+    printf -- '--- denylisted term in the FILE NAME: %s\n' "$name"; hits=1; fi
+  if [ -s "$TMP" ] && ! grep -Iq '' "$TMP"; then
+    printf -- '--- binary file: %s (screenshots and attachments cannot be checked; describe them in text)\n' "$name"
+    hits=1; return; fi
+  camel < "$TMP" > "$TMPC"
+  rule "denylisted term"         "$name" "$TMPC" -i -E -e "$DENYRX"
+  rule "IPv4 address"            "$name" "$TMP" -E '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b'
+  rule "IPv6 / MAC address"      "$name" "$TMP" -E '\b([0-9A-Fa-f]{1,4}:){4,7}[0-9A-Fa-f]{1,4}\b|\b[0-9A-Fa-f]*[0-9][0-9A-Fa-f]*::|::[0-9A-Fa-f]*[0-9][0-9A-Fa-f]*\b'
+  rule "internal hostname"       "$name" "$TMP" -E -i '\b[a-z0-9-]+(\.[a-z0-9-]+)*\.(internal|local|lan|corp|intranet|intra|home\.arpa)\b'
+  rule "email address"           "$name" "$TMP" -E '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
+  rule "private key / token"     "$name" "$TMP" -E 'BEGIN [A-Z ]*PRIVATE KEY|ssh-(ed25519|rsa) AAAA|ghp_[A-Za-z0-9]{20}|glpat-[A-Za-z0-9_-]{10}|xox[bp]-|sk-[A-Za-z0-9]{20}|AKIA[0-9A-Z]{16}'
+  rule "long secret-like string (also catches commit SHAs: write 'the fix commit' instead)" "$name" "$TMP" -E '[A-Za-z0-9+/=]{40,}'
+  [ -n "$IDRX" ] && rule "national ID number" "$name" "$TMP" -E "$IDRX"
+  return 0
+}
+
+# No `mapfile`: macOS ships bash 3.2. `read -d ''` + `-z` keeps unicode and odd file names intact.
+n=0
+case "${1:-}" in
+  "")        while IFS= read -r -d '' f; do [ "$f" = "$SELF" ] && continue; n=$((n+1)); scan "$f" < <(git show ":$f"); done \
+               < <(git diff --cached --name-only -z --diff-filter=ACMR) ;;
+  --all)     while IFS= read -r -d '' f; do [ "$f" = "$SELF" ] && continue; [ -f "$f" ] || continue; n=$((n+1)); scan "$f" < "$f"; done \
+               < <(git ls-files -co --exclude-standard -z) ;;
+  --message) [ -f "${2:-}" ] || { echo "usage: $0 --message <file>" >&2; exit 2; }
+             n=1; scan "commit message" < <(grep -v '^#' "$2") ;;
+  --history) scan "history (changes)" < <(git log -p --all --no-color --format='commit %h' -- . ":(exclude)$SELF")
+             # messages separately: the path filter above skips commits that change no file (e.g. --allow-empty)
+             scan "history (commit messages)" < <(git log --all --format='commit %h%n%B')
+             n=2 ;;
+  *)         echo "usage: $0 [--all | --history | --message <file>]" >&2; exit 2 ;;
+esac
+
+if [ $hits = 1 ]; then
+  echo; echo "(denylist: $DENY, $NTERMS terms)" >&2; echo "REFUSED: rewrite the lines above in neutral terms. Do not bypass with --no-verify." >&2
+  [ "${1:-}" = "--history" ] && echo "A hit in HISTORY means it was already committed: see 'If something slipped' in casebook-core.md before any push." >&2
+  exit 1
+fi
+echo "sanitised: $n item(s) clean (denylist: $DENY, $NTERMS terms)"

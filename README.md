@@ -334,6 +334,7 @@ Features are organized into **tiers** based on dependencies. Install Tier 1 firs
 | 🔨 [Forge Self-Improvement](Feature/Forge-Self-Improvement-System/) | AI creates new skills through pattern detection (human-in-the-loop) | `"Load forge"` |
 | 📋 [Session Briefing](Feature/Session-Briefing-System/) | Auto-delivers context brief at session start — *enhanced by Time-Aware + LRU + Reminders* | `"Load session-briefing"` |
 | 🔥 [Post-Mortem](Feature/Post-Mortem-System/) | Failure learning log — auto-detects mistakes, records prevention actions | `"Load post-mortem"` |
+| 📓 [Casebook](Feature/Casebook-System/) | Portable case studies — diagnosis log, patterns, STAR stories, interview practice, with a sanitise guard so they can leave the job with you — *pairs with Post-Mortem* | `"Load casebook"` |
 | 👁️ [Observation](Feature/Observation-System/) | 4-tier code awareness — Survey, Investigate, Refine, Audit | `"Load observation"` |
 | 🎨 [Image Prompt](Feature/Image-Prompt-System/) | Composition-aware Midjourney/NijiJourney prompt generation | `"Load image-prompt"` |
 | 🖼️ [Image Generation](Feature/Image-Generation-System/) | Render descriptions into real PNGs via the OpenAI gpt-image API — built from your input, cost-confirmed — *pairs with Image Prompt* | `"Load image-generation"` |
